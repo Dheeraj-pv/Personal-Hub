@@ -17,6 +17,7 @@ import secrets
 import sqlite3
 import sys
 import threading
+import time
 import unicodedata
 from collections.abc import Iterable, Iterator
 from datetime import datetime, timezone
@@ -35,8 +36,10 @@ MAX_SLUG = 50
 MAX_TEXT = 200_000
 MAX_LINE = 2_000
 MAX_ITEMS = 500
+TRASH_DAYS = 30
 KINDS = frozenset({"idea", "todo", "link"})
 _BATCH = 500
+_ORPHAN_NAME = re.compile(r"^.+-([a-z0-9]{1,8})\.md$")
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 # One export at a time: two overlapping syncs touching the same note must not interleave
 # their rename/replace steps.
@@ -195,6 +198,54 @@ def _existing(root_fd: int, short: str) -> list[str]:
         )
 
 
+def _to_trash(root_fd: int, trash_fd: int, name: str) -> None:
+    os.replace(name, name, src_dir_fd=root_fd, dst_dir_fd=trash_fd)
+    # A move keeps the old mtime; stamp the deletion time so the purge counts from now.
+    os.utime(name, None, dir_fd=trash_fd)
+
+
+def _purge_trash(root_fd: int) -> None:
+    """Delete trash files older than TRASH_DAYS. Never creates the trash folder."""
+    try:
+        trash_fd = os.open(TRASH, _DIR_FLAGS, dir_fd=root_fd)
+    except FileNotFoundError:
+        return
+    cutoff = time.time() - TRASH_DAYS * 86400
+    try:
+        with os.scandir(trash_fd) as it:
+            old = [
+                e.name
+                for e in it
+                if e.is_file(follow_symlinks=False) and e.stat(follow_symlinks=False).st_mtime < cutoff
+            ]
+        for name in old:
+            os.unlink(name, dir_fd=trash_fd)
+    finally:
+        os.close(trash_fd)
+
+
+def _move_orphans(root_fd: int, known: set[str]) -> int:
+    """Move .md files whose id suffix matches no note in the DB into the trash."""
+    with os.scandir(root_fd) as it:
+        orphans = [
+            e.name
+            for e in it
+            if e.is_file(follow_symlinks=False)
+            and _safe_name(e.name)
+            and (m := _ORPHAN_NAME.match(e.name))
+            and m.group(1) not in known
+        ]
+    if not orphans:
+        return 0
+    trash_fd = _open_trash(root_fd)
+    try:
+        for name in orphans:
+            _to_trash(root_fd, trash_fd, name)
+    finally:
+        os.close(trash_fd)
+    return len(orphans)
+
+
 def _read(root_fd: int, name: str) -> bytes | None:
     try:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=root_fd)
@@ -230,7 +281,7 @@ def _export_one(root_fd: int, note_id: str, data: Any, updated_at: int, deleted:
             trash_fd = _open_trash(root_fd)
             try:
                 for name in existing:
-                    os.replace(name, name, src_dir_fd=root_fd, dst_dir_fd=trash_fd)
+                    _to_trash(root_fd, trash_fd, name)
                     changed = True
             finally:
                 os.close(trash_fd)
@@ -267,17 +318,25 @@ def _rows(conn: sqlite3.Connection, ids: Iterable[str] | None) -> Iterator[tuple
 def _export(db_path: Path, notes_dir: Path, ids: Iterable[str] | None) -> tuple[int, int]:
     """Returns (files changed, notes that failed)."""
     changed = failed = 0
+    known: set[str] = set()
     with _lock:
         root_fd = _open_root(notes_dir)
         try:
             with open_db(db_path) as conn:
                 for note_id, data_json, updated_at, deleted in _rows(conn, ids):
+                    known.add(short_id(note_id))
                     try:
                         data = json.loads(data_json)
                         changed += _export_one(root_fd, note_id, data, updated_at, bool(deleted))
                     except Exception as exc:  # one bad row must not stop the others
                         failed += 1
                         log.error("notes export failed for a note: %s", type(exc).__name__)
+            if ids is None:  # a full rebuild knows every note, so unmatched files are orphans
+                changed += _move_orphans(root_fd, known)
+            try:
+                _purge_trash(root_fd)
+            except OSError as exc:
+                log.error("notes trash purge failed: %s", type(exc).__name__)
         finally:
             os.close(root_fd)
     return changed, failed
@@ -294,6 +353,18 @@ def export_notes(db_path: Path, notes_dir: Path, ids: Iterable[str]) -> None:
 def export_all(db_path: Path, notes_dir: Path) -> tuple[int, int]:
     """Idempotent full rebuild from the DB. Returns (files changed, notes that failed)."""
     return _export(db_path, notes_dir, None)
+
+
+def rebuild_at_startup(db_path: Path, notes_dir: Path) -> None:
+    """Heal files left stale by a crash or a restore. Never raises: the hub must still start."""
+    try:
+        if not notes_dir.expanduser().exists():
+            with open_db(db_path) as conn:
+                if next(_rows(conn, None), None) is None:
+                    return  # nothing to export yet: do not create an empty folder
+        export_all(db_path, notes_dir)
+    except Exception as exc:
+        log.error("notes startup rebuild failed: %s", type(exc).__name__)
 
 
 def main() -> int:

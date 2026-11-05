@@ -178,7 +178,9 @@ passes the backup integrity check, so within two weeks the nightly backups would
 
 **Notes as markdown files:** after each sync of the `notes` app the hub writes one `.md` file per note to
 `~/PersonalHub/notes` (override with `HUB_NOTES_DIR`; keep it under `~/PersonalHub`, or add its folder to
-`ReadWritePaths`). Deleted notes move to `notes/.trash/`. The files are a one-way copy; edit notes in the app.
+`ReadWritePaths`). Deleted notes move to `notes/.trash/` and are deleted for good after 30 days. The files are a one-way copy;
+edit notes in the app. Every hub start rebuilds all files from the database, and any `.md` file that matches no note
+(an orphan) is moved to `.trash` too. Your own files without a `-<id>.md` ending are left alone.
 After a hub reset or restore, rebuild every file from the database (safe to repeat; stop nothing, run as yourself):
 ```bash
 HUB_DB=~/PersonalHub/data/hub.db uv run python -m hub.notes_export

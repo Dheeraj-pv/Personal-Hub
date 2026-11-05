@@ -261,3 +261,74 @@ def test_default_notes_dir():
     assert str(s.notes_dir) == "/x/n"
 
 
+
+
+# ---- trash purge, startup rebuild, orphans ----------------------------------------------------
+
+DAY = 86400
+
+
+def age(path, days):
+    t = path.stat().st_mtime - days * DAY
+    os.utime(path, (t, t))
+
+
+def test_trash_older_than_30_days_is_purged(client, notes_dir):
+    push(client, note())
+    push(client, note(ts=2000, deleted=1))
+    trashed = notes_dir / ".trash" / "hello-world-11111111.md"
+    age(trashed, 31)
+    push(client, note(id="22222222-aaaa-bbbb-cccc-000000000002", title="Other"))
+    assert files(notes_dir / ".trash") == []
+
+
+def test_trash_younger_than_30_days_is_kept(client, notes_dir):
+    push(client, note())
+    push(client, note(ts=2000, deleted=1))
+    age(notes_dir / ".trash" / "hello-world-11111111.md", 29)
+    push(client, note(id="22222222-aaaa-bbbb-cccc-000000000002", title="Other"))
+    assert files(notes_dir / ".trash") == ["hello-world-11111111.md"]
+
+
+def test_deleting_an_old_file_restarts_the_trash_clock(client, notes_dir):
+    # The file was last written 60 days ago; deleting it today must not purge it at once.
+    push(client, note())
+    age(notes_dir / "hello-world-11111111.md", 60)
+    push(client, note(ts=2000, deleted=1))
+    assert files(notes_dir / ".trash") == ["hello-world-11111111.md"]
+
+
+def test_startup_rebuild_restores_a_missing_file(tmp_path, notes_dir):
+    s = Settings(token=TOKEN, db_path=tmp_path / "data" / "hub.db", notes_dir=notes_dir)
+    first = TestClient(create_app(s), raise_server_exceptions=False)
+    push(first, note())
+    (notes_dir / "hello-world-11111111.md").unlink()
+    create_app(s)  # a hub restart
+    assert files(notes_dir) == ["hello-world-11111111.md"]
+
+
+def test_startup_rebuild_failure_does_not_stop_the_hub(tmp_path, monkeypatch, caplog):
+    def boom(*a, **k):
+        raise RuntimeError("disk gone")
+
+    monkeypatch.setattr(notes_export, "export_all", boom)
+    (tmp_path / "notes").mkdir()
+    s = Settings(token=TOKEN, db_path=tmp_path / "data" / "hub.db", notes_dir=tmp_path / "notes")
+    create_app(s)
+    assert "startup rebuild failed: RuntimeError" in caplog.text
+
+
+def test_rebuild_moves_orphans_to_trash(client, notes_dir):
+    push(client, note())
+    (notes_dir / "gone-note-deadbeef.md").write_text("stale")
+    (notes_dir / "readme.md").write_text("mine")  # no id suffix: not ours, left alone
+    notes_export.export_all(client.app.state.settings.db_path, notes_dir)
+    assert files(notes_dir) == ["hello-world-11111111.md", "readme.md"]
+    assert files(notes_dir / ".trash") == ["gone-note-deadbeef.md"]
+
+
+def test_single_note_export_does_not_touch_other_files(client, notes_dir):
+    push(client, note())
+    (notes_dir / "gone-note-deadbeef.md").write_text("stale")
+    push(client, note(ts=2000, title="Hello again"))
+    assert "gone-note-deadbeef.md" in files(notes_dir)

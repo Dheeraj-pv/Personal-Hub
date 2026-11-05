@@ -22,7 +22,7 @@ from .config import Settings, load_settings
 from .db import init_db, open_db
 from .notes_export import APP as NOTES_APP
 from .notes_export import TABLE as NOTES_TABLE
-from .notes_export import export_notes
+from .notes_export import export_notes, rebuild_at_startup
 from .schemas import MAX_CHANGES, SyncIn
 from .sync import health_apps, instance_id, run_sync
 
@@ -77,6 +77,8 @@ async def _read_body(request: Request) -> bytes:
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or load_settings()
     init_db(settings.db_path)
+    if settings.notes_dir is not None:
+        rebuild_at_startup(settings.db_path, settings.notes_dir)
     app = FastAPI(title="Personal Hub", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.settings = settings
 
