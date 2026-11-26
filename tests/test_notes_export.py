@@ -1,6 +1,7 @@
 import json
 import os
 import stat
+import time
 
 import pytest
 from conftest import TOKEN, auth, ch, sync
@@ -68,6 +69,28 @@ def test_todo_and_link(client, notes_dir):
     assert "# Shop\n\n- [x] milk\n- [ ] eggs\n" in todo
     link = (notes_dir / "site-33333333.md").read_text()
     assert "# Site\n\nhttps://e.com/a\n\nwhy\n" in link
+
+
+def test_reminder_gets_a_local_remind_at_line(client, notes_dir, monkeypatch):
+    # 2026-11-21 03:30 UTC is 09:00 in India (+05:30). The line must follow the hub's own zone.
+    monkeypatch.setenv("TZ", "Asia/Kolkata")
+    time.tzset()
+    try:
+        push(client,
+             note(kind="reminder", title="Pack white shoes", body="Trip tomorrow",
+                  remind_at_ms=1_795_231_800_000),
+             note(id="44444444-x", kind="reminder", title="No time yet"),
+             note(id="55555555-x", kind="idea", title="Idea", remind_at_ms=1_795_231_800_000))
+        text = (notes_dir / "pack-white-shoes-11111111.md").read_text()
+        assert "kind: reminder\n" in text
+        assert "updated: 1970-01-01T00:00:01.000Z\nremind_at: 2026-11-21T09:00+05:30\n---\n" in text
+        assert text.endswith("# Pack white shoes\n\nTrip tomorrow\n")
+        # No time (or an invalid one) means no line; other kinds never get one.
+        assert "remind_at" not in (notes_dir / "no-time-yet-44444444.md").read_text()
+        assert "remind_at" not in (notes_dir / "idea-55555555.md").read_text()
+    finally:
+        monkeypatch.undo()
+        time.tzset()
 
 
 def test_archived_is_exported(client, notes_dir):

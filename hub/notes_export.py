@@ -37,7 +37,7 @@ MAX_TEXT = 200_000
 MAX_LINE = 2_000
 MAX_ITEMS = 500
 TRASH_DAYS = 30
-KINDS = frozenset({"idea", "todo", "link"})
+KINDS = frozenset({"idea", "todo", "link", "reminder"})
 _BATCH = 500
 _ORPHAN_NAME = re.compile(r"^.+-([a-z0-9]{1,8})\.md$")
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -116,6 +116,17 @@ def _iso(ms: Any) -> str | None:
     return dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+def _iso_local(ms: Any) -> str | None:
+    """Reminder time as ISO 8601 in the hub machine's local time zone (with its UTC offset)."""
+    if isinstance(ms, bool) or not isinstance(ms, (int, float)):
+        return None
+    try:
+        dt = datetime.fromtimestamp(ms / 1000, tz=timezone.utc).astimezone()
+    except (OverflowError, OSError, ValueError):
+        return None
+    return dt.isoformat(timespec="minutes")
+
+
 def render(note_id: str, data: dict[str, Any], updated_at: int) -> str:
     kind = data.get("kind")
     kind = kind if isinstance(kind, str) and kind in KINDS else "idea"
@@ -136,6 +147,9 @@ def render(note_id: str, data: dict[str, Any], updated_at: int) -> str:
         f"updated: {updated or 'null'}",
         "---",
     ]
+    remind_at = _iso_local(data.get("remind_at_ms")) if kind == "reminder" else None
+    if remind_at:
+        head.insert(-1, f"remind_at: {remind_at}")
     parts = ["\n".join(head), f"# {title}"]
     if kind == "link" and url:
         parts.append(url)
